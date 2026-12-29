@@ -5,27 +5,49 @@
  * Gemini API. Its job is to:
  *
  *   1. Authenticate requests (trial device IDs or license keys)
- *   2. Strip all identity headers before forwarding to Google
- *   3. Forward the request body to Gemini without reading or logging it
+ *   2. Forward only content-type, accept and content-length to Google
+ *   3. Forward the request body to Gemini
  *   4. Return the response to the client
  *
  * What this proxy does NOT do:
- *   - Log, store, or inspect request bodies (transcript text, images, etc.)
+ *   - Log or store request or response bodies (transcript text)
  *   - Send request content to any service other than Google's Gemini API
  *   - Associate transcript content with device identifiers or license keys
  *
+ * Most request bodies stream straight through. Two kinds are held in memory
+ * first:
+ *   - Live meeting requests on gemini-3.1-flash-lite (`assistant` and
+ *     `assistantSubtask`, up to 256 KB). The proxy parses the JSON to replace
+ *     MimicScribe's fixed `systemInstruction` with a cached copy at Google.
+ *     Only that instruction text is cached. See gemini-cache.ts.
+ *   - Free-tier dictation requests, to enforce a 256 KB size limit.
+ *
  * The response stream is piped through a TransformStream that scans each
- * chunk inline for the token count used in trial-budget tracking — chunks
- * pass straight to the client and the body is never buffered or copied.
+ * chunk inline for token counts. Chunks pass straight to the client.
  *
  * The only data logged is structured metadata: model name, feature tag, auth
- * type, a truncated identity prefix (first 8 chars), and timing in milliseconds.
+ * type, a truncated identity prefix (first 8 chars), request size, cache
+ * result, and timing in milliseconds.
  */
+
+import { readBodyCapped } from './body';
+import {
+	EXPLICIT_CACHE_MAX_BODY_BYTES,
+	evictExplicitCache,
+	isCachedContentError,
+	isExplicitCacheCandidate,
+	prepareExplicitCacheRewrite,
+	scheduleExplicitCacheWarm,
+	type PreparedExplicitCache,
+} from './gemini-cache';
+import { billedTokens, tokenCountingTransform } from './gemini-usage';
 
 export interface Env {
 	GEMINI_API_KEY: string;
 	TRIAL_USAGE: KVNamespace;
 	TRIAL_COUNTER: DurableObjectNamespace;
+	/** "0" turns instruction caching off. */
+	GEMINI_EXPLICIT_CACHE?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -53,13 +75,6 @@ export function parseAuth(request: Request): AuthContext | null {
 		shortId: identity.slice(0, 8),
 	};
 }
-
-// ---------------------------------------------------------------------------
-// Token count regexes — module-level to avoid recompilation per request.
-// ---------------------------------------------------------------------------
-
-const PROMPT_TOKEN_RE = /"promptTokenCount"\s*:\s*(\d+)/;
-const CANDIDATES_TOKEN_RE = /"candidatesTokenCount"\s*:\s*(\d+)/;
 
 // ---------------------------------------------------------------------------
 // Rate limiting (KV-backed, survives isolate restarts)
@@ -91,18 +106,25 @@ export async function checkMinuteRateLimit(
 // ---------------------------------------------------------------------------
 
 /**
- * Strip all MimicScribe-specific headers before forwarding to Google.
- * Google never receives the device identifier, license key, or feature tag.
+ * Build the headers sent to Google. Only these three are copied, so Google
+ * never receives the device identifier, license key, feature tag, meeting ID,
+ * or IP address.
  */
-export function strippedHeaders(headers: Headers): Headers {
-	const out = new Headers(headers);
-	out.delete('X-Device-Id');
-	out.delete('X-License-Key');
-	out.delete('X-Feature');
-	out.delete('X-Meeting-Id');
-	out.delete('X-Action-Id');
-	out.delete('X-Local-Date');
-	out.delete('Host');
+export function strippedHeaders(
+	headers: Headers,
+	includeContentLength = true,
+): Headers {
+	const out = new Headers();
+	for (const name of ['content-type', 'accept']) {
+		const value = headers.get(name);
+		if (value) out.set(name, value);
+	}
+	if (includeContentLength) {
+		const len = headers.get('content-length');
+		if (len && /^\d+$/.test(len.trim())) {
+			out.set('content-length', len.trim());
+		}
+	}
 	return out;
 }
 
@@ -116,6 +138,11 @@ export function filteredResponseHeaders(headers: Headers): Headers {
 	for (const name of allowed) {
 		const value = headers.get(name);
 		if (value) out.set(name, value);
+	}
+	// Prevent Cloudflare edge compression/buffering from holding small SSE
+	// frames before flushing them to the client, and forbid intermediary storage.
+	if (out.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+		out.set('Cache-Control', 'no-cache, no-store, no-transform');
 	}
 	return out;
 }
@@ -135,15 +162,7 @@ const ALLOWED_MODELS = new Set(['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'
 const GEMINI_ALLOWLIST: Array<{ methods: Set<string>; re: RegExp }> = [
 	{
 		methods: new Set(['POST']),
-		re: /^\/v1beta\/models\/[a-zA-Z0-9._-]+:generateContent$/,
-	},
-	{
-		methods: new Set(['POST']),
-		re: /^\/v1beta\/cachedContents$/,
-	},
-	{
-		methods: new Set(['DELETE']),
-		re: /^\/v1beta\/cachedContents\/[a-zA-Z0-9._-]+$/,
+		re: /^\/v1beta\/models\/[a-zA-Z0-9._-]+:(?:stream)?[Gg]enerateContent$/,
 	},
 ];
 
@@ -159,79 +178,32 @@ function validateGeminiPath(method: string, pathname: string): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Rewrite `/api/gemini/v1beta/models/...` to the real Google endpoint and
- * inject the server-side API key. The client never sees or sends the key.
+ * Rewrite `/api/gemini/v1beta/models/...` to the real Google endpoint. The
+ * server-side API key goes in a header; the client never sees or sends it.
  */
-export function buildGeminiUrl(request: Request, apiKey: string): string {
+export function buildGeminiUrl(request: Request): string {
 	const url = new URL(request.url);
 	const googlePath = url.pathname.replace(/^\/api\/gemini/, '');
 	const googleUrl = new URL(
 		`https://generativelanguage.googleapis.com${googlePath}`,
 	);
-	url.searchParams.forEach((value, name) => {
-		if (name !== 'key') googleUrl.searchParams.set(name, value);
-	});
-	googleUrl.searchParams.set('key', apiKey);
+	if (url.searchParams.get('alt') === 'sse') {
+		googleUrl.searchParams.set('alt', 'sse');
+	}
 	return googleUrl.toString();
 }
 
 // ---------------------------------------------------------------------------
-// Token-counting transform
+// Token budget and request sizes
 // ---------------------------------------------------------------------------
 
-/**
- * Create a TransformStream that passes chunks through to the client unchanged
- * while scanning for `promptTokenCount` and `candidatesTokenCount` in the JSON.
- *
- * No tee, no buffering — each chunk is read once, scanned, and forwarded.
- * The returned promise resolves with the total token count when the stream
- * completes (or 0 if the counts aren't found / client disconnects early).
- */
-function tokenCountingTransform(): {
-	transform: TransformStream;
-	tokens: Promise<number>;
-} {
-	let promptTokens = 0;
-	let candidatesTokens = 0;
-	let found = false;
-	const decoder = new TextDecoder();
-	let prev = '';
-
-	let resolveTokens: (n: number) => void;
-	const tokens = new Promise<number>((resolve) => {
-		resolveTokens = resolve;
-	});
-
-	const transform = new TransformStream({
-		transform(chunk, controller) {
-			controller.enqueue(chunk);
-			if (found) return;
-
-			const text = decoder.decode(chunk, { stream: true });
-			const window = prev + text;
-
-			if (promptTokens === 0 && window.includes('"promptTokenCount"')) {
-				const pm = PROMPT_TOKEN_RE.exec(window);
-				if (pm) promptTokens = parseInt(pm[1], 10);
-			}
-			if (candidatesTokens === 0 && window.includes('"candidatesTokenCount"')) {
-				const cm = CANDIDATES_TOKEN_RE.exec(window);
-				if (cm) candidatesTokens = parseInt(cm[1], 10);
-			}
-			if (promptTokens > 0 && candidatesTokens > 0) {
-				found = true;
-				resolveTokens(promptTokens + candidatesTokens);
-			}
-
-			prev = window.length > 64 ? window.slice(-64) : window;
-		},
-		flush() {
-			if (!found) resolveTokens(promptTokens + candidatesTokens);
-		},
-	});
-
-	return { transform, tokens };
-}
+/** Free-tier dictation requests are held in memory up to this size. */
+const FREE_VOICE_MAX_REQUEST_BYTES = 256 * 1024;
+const VOICE_TYPING_FEATURES = new Set([
+	'insert',
+	'instruction',
+	'instructionWebSearch',
+]);
 
 async function recordFreeUserTokens(
 	tokens: number,
@@ -257,17 +229,16 @@ async function recordFreeUserTokens(
  * Handle an incoming Gemini API request.
  *
  * Privacy-relevant behavior:
- *   - `request.body` is forwarded directly to Google via `fetch()`. It is
- *     never read, buffered, or logged by this worker.
+ *   - Request bodies are never logged or stored. Most stream straight to
+ *     Google; the two kinds held in memory are listed at the top of this file.
  *   - `console.log` only records metadata (model, feature, auth type,
- *     truncated ID prefix, timing). No content.
+ *     truncated ID prefix, size, cache result, timing). No content.
  *   - The response stream is piped through a TransformStream that scans
- *     each chunk inline for `usageMetadata`. Chunks pass through to the
- *     client unchanged — the body is never buffered. Only the integer
- *     token count is retained.
+ *     each chunk inline for token counts. Chunks pass through to the client
+ *     unchanged.
  *   - The upstream fetch runs in parallel with auth/rate-limit checks for
  *     latency. Deny paths call `controller.abort()` to cancel the in-flight
- *     request.
+ *     request, so a refused request may already have reached Google.
  */
 export async function handleGeminiProxy(
 	request: Request,
@@ -286,9 +257,7 @@ export async function handleGeminiProxy(
 	}
 
 	// Enforce the model allowlist — only the models the app actually uses.
-	// Cache-management paths (/cachedContents) carry no model, so `model` is
-	// 'unknown'; skip the check for them and let the path allowlist govern.
-	if (model !== 'unknown' && !ALLOWED_MODELS.has(model)) {
+	if (!ALLOWED_MODELS.has(model)) {
 		console.log(
 			`[gemini] MODEL_BLOCKED model=${model} auth=${auth.type} id=${auth.shortId}`,
 		);
@@ -301,34 +270,81 @@ export async function handleGeminiProxy(
 	// primary + hedge pair, shares it) so the counter charges an action once.
 	const actionId = request.headers.get('X-Action-Id');
 	const localDate = request.headers.get('X-Local-Date');
-	const isCacheManagement = url.pathname.includes('/cachedContents');
 
-	// Trial users must provide X-Feature for non-cache requests
-	if (auth.deviceId && !isCacheManagement && !feature) {
+	// Trial users must provide X-Feature
+	if (auth.deviceId && !feature) {
 		return new Response('Missing X-Feature header', { status: 400 });
 	}
 
-	// Fire upstream fetch immediately, in parallel with auth-side checks. The
-	// proxy itself never reads, buffers, or logs the body — that's the privacy
-	// guarantee. Deny paths abort the in-flight request via AbortController.
+	const declaredBytes = Number(request.headers.get('Content-Length') ?? NaN);
+
+	// Free-tier dictation: hold the body to enforce the size limit.
+	let voiceBody: ArrayBuffer | null = null;
+	if (auth.deviceId && feature && VOICE_TYPING_FEATURES.has(feature)) {
+		voiceBody = await readBodyCapped(request, FREE_VOICE_MAX_REQUEST_BYTES);
+		if (!voiceBody) return tooLargeResponse();
+	}
+
+	// Live meeting requests: hold the body to swap the fixed instructions for a
+	// cached copy. The transcript is in `contents`, which is passed on unchanged.
+	let prepared: PreparedExplicitCache | null = null;
+	if (
+		isExplicitCacheCandidate({
+			method: request.method,
+			model,
+			feature,
+			contentEncoding: request.headers.get('Content-Encoding'),
+			declaredBytes,
+			envFlag: env.GEMINI_EXPLICIT_CACHE,
+		})
+	) {
+		const raw = await readBodyCapped(request, EXPLICIT_CACHE_MAX_BODY_BYTES);
+		if (!raw) return tooLargeResponse();
+		let text: string;
+		try {
+			text = new TextDecoder('utf-8', {
+				fatal: true,
+				ignoreBOM: false,
+			}).decode(raw);
+		} catch {
+			return new Response('Bad request', { status: 400 });
+		}
+		prepared = await prepareExplicitCacheRewrite(text, model, env);
+	}
+
+	// Fire upstream fetch immediately, in parallel with auth-side checks. Deny
+	// paths abort the in-flight request via AbortController.
 	const controller = new AbortController();
 	const geminiStart = Date.now();
-	const geminiPromise = fetch(buildGeminiUrl(request, env.GEMINI_API_KEY), {
-		method: request.method,
-		headers: strippedHeaders(request.headers),
-		body:
-			request.method !== 'GET' && request.method !== 'HEAD'
-				? request.body
-				: undefined,
-		signal: controller.signal,
-	});
+	const startUpstream = (useOriginalBody = false): Promise<Response> => {
+		const body = prepared
+			? useOriginalBody
+				? prepared.rawBody
+				: (prepared.rewrittenBody ?? prepared.rawBody)
+			: (voiceBody ?? request.body);
+		const headers = strippedHeaders(
+			request.headers,
+			prepared === null && voiceBody === null,
+		);
+		headers.set('x-goog-api-key', env.GEMINI_API_KEY);
+		return fetch(buildGeminiUrl(request), {
+			method: request.method,
+			headers,
+			body,
+			redirect: 'manual',
+			signal: controller.signal,
+		});
+	};
+	const geminiPromise = startUpstream();
+	// A deny path aborts this request without awaiting it.
+	geminiPromise.catch(() => {});
 
 	const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
 	const authStart = Date.now();
 	const [identityAllowed, ipAllowed, authResult] = await Promise.all([
 		checkMinuteRateLimit(env.TRIAL_USAGE, `gemini:${auth.identity}`, 30),
 		checkMinuteRateLimit(env.TRIAL_USAGE, `gemini-ip:${ip}`, 60),
-		checkAuth(auth, feature, meetingId, actionId, localDate, isCacheManagement, env),
+		checkAuth(auth, feature, meetingId, actionId, localDate, env),
 	]);
 	const authMs = Date.now() - authStart;
 
@@ -359,6 +375,35 @@ export async function handleGeminiProxy(
 	let geminiResponse: Response;
 	try {
 		geminiResponse = await geminiPromise;
+		if (
+			prepared?.usedCacheName &&
+			prepared.hash &&
+			[400, 403, 404].includes(geminiResponse.status)
+		) {
+			// Google may have dropped the cached instructions: send the original
+			// request once. Google's error text is checked, never logged.
+			const errorBody = await geminiResponse.text();
+			if (isCachedContentError(geminiResponse.status, errorBody)) {
+				ctx.waitUntil(
+					evictExplicitCache(
+						prepared.hash,
+						prepared.usedCacheName,
+						env.TRIAL_USAGE,
+						{ status: geminiResponse.status, errorBody },
+					),
+				);
+				prepared.shouldWarm = false;
+				geminiResponse = await startUpstream(true);
+			} else {
+				const headers = new Headers(geminiResponse.headers);
+				headers.delete('content-length');
+				headers.delete('content-encoding');
+				geminiResponse = new Response(errorBody, {
+					status: geminiResponse.status,
+					headers,
+				});
+			}
+		}
 	} catch (err) {
 		const geminiMs = Date.now() - geminiStart;
 		const totalMs = Date.now() - reqStart;
@@ -366,6 +411,16 @@ export async function handleGeminiProxy(
 			`[gemini] FETCH_ERROR model=${model} feature=${feature} auth=${auth.type} id=${auth.shortId} authMs=${authMs} geminiMs=${geminiMs} totalMs=${totalMs} error=${err instanceof Error ? err.message : 'unknown'}`,
 		);
 		return new Response('Upstream error', { status: 502 });
+	}
+
+	if (geminiResponse.status >= 300 && geminiResponse.status < 400) {
+		return new Response('Upstream error', { status: 502 });
+	}
+
+	// Cache the fixed instructions for later requests, only after Google
+	// accepted this one. Production also skips new and unverified devices.
+	if (geminiResponse.ok && prepared?.shouldWarm) {
+		scheduleExplicitCacheWarm(prepared, env, ctx);
 	}
 
 	const geminiMs = Date.now() - geminiStart;
@@ -378,7 +433,7 @@ export async function handleGeminiProxy(
 
 	// Metadata-only log line — no request or response content
 	console.log(
-		`[gemini] OK model=${model} feature=${feature} auth=${auth.type} id=${auth.shortId} authMs=${authMs} geminiMs=${geminiMs} totalMs=${totalMs} status=${geminiResponse.status}`,
+		`[gemini] OK model=${model} feature=${feature} auth=${auth.type} id=${auth.shortId} bytes=${request.headers.get('Content-Length') ?? '-'} authMs=${authMs} geminiMs=${geminiMs} totalMs=${totalMs} status=${geminiResponse.status}${prepared?.hash ? ` cache=${prepared.usedCacheName ? 'hit' : 'miss'}` : ''}`,
 	);
 
 	// Light licensed users: tally the meeting against the per-cycle cap, but only
@@ -400,10 +455,19 @@ export async function handleGeminiProxy(
 	// for the token count inline. Chunks pass straight to the client; only
 	// the integer count is retained for lifetime budget tracking.
 	if (auth.deviceId && geminiResponse.body) {
-		const { transform, tokens } = tokenCountingTransform();
+		// ~4 bytes per token, counted if the client disconnects before Google
+		// reports usage.
+		const minPromptTokens =
+			geminiResponse.ok && declaredBytes > 0
+				? Math.max(1, Math.floor(declaredBytes / 4))
+				: 0;
+		responseHeaders.delete('content-length');
+		const { transform, tokens } = tokenCountingTransform(minPromptTokens);
 		const readable = geminiResponse.body.pipeThrough(transform);
 		ctx.waitUntil(
-			tokens.then((t) => recordFreeUserTokens(t, auth.deviceId!, env)),
+			tokens.then((t) =>
+				recordFreeUserTokens(billedTokens(t), auth.deviceId!, env),
+			),
 		);
 		return new Response(readable, {
 			status: geminiResponse.status,
@@ -512,6 +576,13 @@ function denialCodeFor(reason: string | undefined): string | undefined {
 	);
 }
 
+function tooLargeResponse(): Response {
+	return new Response('Request too large', {
+		status: 413,
+		headers: { 'X-Denial-Reason': 'request_too_large' },
+	});
+}
+
 function rateLimitedResponse(): Response {
 	return new Response('Rate limited', {
 		status: 429,
@@ -525,32 +596,27 @@ async function checkAuth(
 	meetingId: string | null,
 	actionId: string | null,
 	localDate: string | null,
-	isCacheManagement: boolean,
 	env: Env,
 ): Promise<AuthResult> {
 	if (auth.deviceId) {
 		// Trial users: check against Durable Object for per-feature caps
-		// and lifetime token budgets. Cache management requests only check
-		// the lifetime budget (no feature increment).
+		// and lifetime token budgets.
 		//
 		// The DO call includes deviceId, meetingId and actionId so the DO can
 		// enforce per-meeting caps (e.g., one summary per meeting) and count a
-		// retried action once. These values are
-		// stored in the DO's transient state for cap tracking only — they are
-		// not logged or sent to any external service.
+		// retried action once. The DO stores them for cap tracking only — they
+		// are not sent to any external service.
 		const stub = env.TRIAL_COUNTER.get(
 			env.TRIAL_COUNTER.idFromName(`trial:${auth.deviceId}`),
 		);
-		const body = isCacheManagement
-			? { type: 'checkLifetime' }
-			: {
-					type: 'checkAndIncrement',
-					feature,
-					meetingId: meetingId ?? undefined,
-					actionId: actionId ?? undefined,
-					deviceId: auth.deviceId,
-					localDate: localDate ?? undefined,
-				};
+		const body = {
+			type: 'checkAndIncrement',
+			feature,
+			meetingId: meetingId ?? undefined,
+			actionId: actionId ?? undefined,
+			deviceId: auth.deviceId,
+			localDate: localDate ?? undefined,
+		};
 		const resp = await stub.fetch('https://do/', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
